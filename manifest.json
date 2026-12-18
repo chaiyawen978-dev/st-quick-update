@@ -1,0 +1,12 @@
+{
+    "display_name": "插件秒更",
+    "loading_order": 5,
+    "requires": [],
+    "optional": [],
+    "js": "index.js",
+    "css": "style.css",
+    "author": "chaiyawen978-dev",
+    "version": "1.0.0",
+    "homePage": "https://github.com/chaiyawen978-dev/st-quick-update",
+    "auto_update": true
+}
