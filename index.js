@@ -25,16 +25,19 @@
     safe(() => {
         const W = window, D = document;
         const keep = (node, d) => { if (!d || !node) return; const r = R(d); if (node.nodeType === 11) node.childNodes.forEach(n => r.dom.push(new WeakRef(n))); else r.dom.push(new WeakRef(node)); };
-        const wrapIns = (proto, name, pick) => { const o = proto[name]; if (typeof o !== 'function') return; proto[name] = function (...a) { let d = ''; try { d = owner(); if (d) pick(a).forEach(n => keep(n, d)); } catch (e) { } return o.apply(this, a); }; };
+        const chatEl = () => D.getElementById('chat');
+        // 只记插进「页面上」且不在聊天区里的东西：酒馆渲染消息时不去算调用栈，手机上不卡
+        const worth = el => { try { if (!el || !el.isConnected) return false; const c = chatEl(); return !(c && (el === c || c.contains(el))); } catch (e) { return false; } };
+        const wrapIns = (proto, name, pick, host) => { const o = proto[name]; if (typeof o !== 'function') return; proto[name] = function (...a) { try { const h = host ? host(this) : this; if (worth(h)) { const d = owner(); if (d) pick(a).forEach(n => keep(n, d)); } } catch (e) { } return o.apply(this, a); }; };
         wrapIns(Node.prototype, 'appendChild', a => [a[0]]);
         wrapIns(Node.prototype, 'insertBefore', a => [a[0]]);
-        ['append', 'prepend', 'before', 'after'].forEach(n => wrapIns(Element.prototype, n, a => a.filter(x => x && typeof x === 'object')));
-        wrapIns(Element.prototype, 'insertAdjacentElement', a => [a[1]]);
+        ['append', 'prepend'].forEach(n => wrapIns(Element.prototype, n, a => a.filter(x => x && typeof x === 'object')));
+        ['before', 'after'].forEach(n => wrapIns(Element.prototype, n, a => a.filter(x => x && typeof x === 'object'), el => el.parentElement));
+        wrapIns(Element.prototype, 'insertAdjacentElement', a => [a[1]], el => el.parentElement || el);
         const oAdd = EventTarget.prototype.addEventListener;
         EventTarget.prototype.addEventListener = function (t, f, o) { try { if (this === W || this === D || this === D.body || this === D.documentElement) { const d = owner(); if (d) R(d).lis.push([this, t, f, o]); } } catch (e) { } return oAdd.call(this, t, f, o); };
-        const oSI = W.setInterval, oST = W.setTimeout;
-        W.setInterval = function (...a) { const id = oSI.apply(this, a); try { const d = owner(); if (d) R(d).tim.add(id); } catch (e) { } return id; };
-        W.setTimeout = function (...a) { const id = oST.apply(this, a); try { const d = owner(); if (d) R(d).tim.add(id); } catch (e) { } return id; };
+        const oSI = W.setInterval;
+        W.setInterval = function (...a) { const id = oSI.apply(W, a); try { const d = owner(); if (d) R(d).tim.add(id); } catch (e) { } return id; };
         const oObs = MutationObserver.prototype.observe;
         MutationObserver.prototype.observe = function (...a) { try { const d = owner(); if (d) R(d).obs.push(this); } catch (e) { } return oObs.apply(this, a); };
     });
@@ -55,7 +58,7 @@
         const es = (() => { try { return SillyTavern.getContext().eventSource; } catch (e) { return null; } })();
         r.ev.forEach(([t, f]) => safe(() => es.removeListener(t, f)));
         r.lis.forEach(([el, t, f, o]) => safe(() => el.removeEventListener(t, f, o)));
-        r.tim.forEach(id => { safe(() => clearInterval(id)); safe(() => clearTimeout(id)); });
+        r.tim.forEach(id => safe(() => clearInterval(id)));
         r.obs.forEach(o => safe(() => o.disconnect()));
         r.jq.forEach(([$el, a]) => safe(() => { const h = a.filter(x => typeof x === 'function').pop(); if (typeof a[0] === 'string') { if (typeof a[1] === 'string') $el.off(a[0], a[1], h); else $el.off(a[0], h); } else $el.off(a[0]); }));
         r.dom.forEach(w => safe(() => { const n = w.deref(); if (n && n.isConnected) n.remove(); }));
