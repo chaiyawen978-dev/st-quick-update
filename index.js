@@ -130,7 +130,8 @@
     async function check(it) {
         it.state = 'busy'; draw();
         try {
-            const r = await post('/api/extensions/version', { extensionName: it.dir, global: it.global });
+            let r = await post('/api/extensions/version', { extensionName: it.dir, global: it.global });
+            if (!r.ok) { await new Promise(k => setTimeout(k, 1500)); r = await post('/api/extensions/version', { extensionName: it.dir, global: it.global }); } // GitHub 偶尔握手失败，隔一下再试一次
             if (!r.ok) throw 0;
             const d = await r.json();
             it.hash = String(d.currentCommitHash || '').slice(0, 7);
@@ -143,7 +144,7 @@
         draw();
         // 一次查 3 个，快一点
         const q = list.slice(); const run = async () => { while (q.length) await check(q.shift()); };
-        await Promise.all([run(), run(), run()]);
+        await run(); // 一个一个查，太多同时连 GitHub 容易握手失败
         badge();
     }
     async function update(it) {
@@ -240,7 +241,7 @@
         root.querySelector('.qu-n').textContent = list.length ? (nNew ? `${nNew} 个可更新` : `${list.length} 个插件`) : '';
         root.querySelector('.qu-list').innerHTML = list.length ? list.map((it, i) => `<div class="qu-row s-${it.state}">
   <div class="qu-t"><div class="qu-ti">${esc(it.title)}</div><div class="qu-sub">${esc([it.ver && 'v' + it.ver, it.hash].filter(Boolean).join(' · ') || it.dir)}</div></div>
-  ${it.state === 'new' ? `<button type="button" class="qu-b" data-act="one" data-i="${i}">更新</button>` : `<span class="qu-s">${STATE[it.state] || ''}</span>`}
+  ${it.state === 'new' || it.state === 'err' ? `<button type="button" class="qu-b ${it.state === 'err' ? 'ghost' : ''}" data-act="one" data-i="${i}">${it.state === 'err' ? '重试更新' : '更新'}</button>` : `<span class="qu-s">${STATE[it.state] || ''}</span>`}
 </div>`).join('') : '<div class="qu-empty">正在读取插件…</div>';
         if (!reloadTimer) {
             const need = list.some(x => x.state === 'need');
@@ -282,7 +283,7 @@
         ui();
         let n = 0; const t = setInterval(() => { ui(); if ((document.getElementById('qu-wand') && document.getElementById('qu-settings')) || ++n > 30) clearInterval(t); }, 1000);
         let didReady = false;
-        const ready = () => { if (didReady) return; didReady = true; patchEvents(); goBack(); if (S().auto !== false) setTimeout(() => { discover().then(l => { list = l; const q = list.slice(); const run = async () => { while (q.length) await check(q.shift()); }; return Promise.all([run(), run()]); }).then(badge).catch(() => { }); }, 4000); };
+        const ready = () => { if (didReady) return; didReady = true; patchEvents(); goBack(); if (S().auto !== false) setTimeout(() => { discover().then(l => { list = l; const q = list.slice(); const run = async () => { while (q.length) await check(q.shift()); }; return run(); }).then(badge).catch(() => { }); }, 4000); };
         try { const { eventSource, eventTypes: E } = ctx(); if (eventSource && E?.APP_READY) eventSource.once ? eventSource.once(E.APP_READY, ready) : eventSource.on(E.APP_READY, ready); else setTimeout(ready, 3000); } catch (e) { setTimeout(ready, 3000); }
         setTimeout(ready, 6000); // 万一错过了 APP_READY
         window.QuickUpdate = { open, checkAll };
