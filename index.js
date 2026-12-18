@@ -1,6 +1,105 @@
 // 插件秒更 · SillyTavern / TauriTavern 前端扩展
 // 不用退出酒馆：一键检查、更新第三方插件，更新完原地刷新几秒，自动回到刚才的聊天。
 (() => {
+    /* ================= 热更新：记下每个插件留下的东西，换新代码前清掉 =================
+       靠调用栈认出是哪个插件：/scripts/extensions/third-party/<文件夹>/…
+       只记：插入页面的元素、window/document/body 上的监听、定时器、MutationObserver、酒馆事件、jQuery 的 document 监听 */
+    const TP = /\/scripts\/extensions\/third-party\/([^/?#\s)]+)\//;
+    const frames = () => { const L = Error.stackTraceLimit; try { Error.stackTraceLimit = 40; return String(new Error().stack || '').split('\n'); } catch (e) { return []; } finally { Error.stackTraceLimit = L; } };
+    const SELF = (() => { for (const f of frames()) { const m = f.match(TP); if (m) return m[1]; } return 'st-quick-update'; })();
+    // 第一层不是 jQuery/酒馆库的调用者是谁；不是插件就返回空（酒馆自己干的事不算到插件头上）
+    function owner() {
+        for (const f of frames().slice(2)) {
+            if (/at (Error|owner|frames)\b/.test(f)) continue;
+            const m = f.match(TP);
+            if (m) { if (m[1] === SELF) continue; return m[1]; }
+            if (/jquery|\/lib\.js|\/lib\/|<anonymous>/i.test(f) || !/https?:|\//.test(f)) continue;
+            return '';
+        }
+        return '';
+    }
+    const reg = new Map();
+    const R = d => { let r = reg.get(d); if (!r) reg.set(d, r = { dom: [], lis: [], tim: new Set(), obs: [], ev: [], jq: [] }); return r; };
+    let hot = null; // 正在热加载的插件：记它新注册的酒馆事件，加载完补触发一次
+    const safe = f => { try { f(); } catch (e) { } };
+    safe(() => {
+        const W = window, D = document;
+        const keep = (node, d) => { if (!d || !node) return; const r = R(d); if (node.nodeType === 11) node.childNodes.forEach(n => r.dom.push(new WeakRef(n))); else r.dom.push(new WeakRef(node)); };
+        const wrapIns = (proto, name, pick) => { const o = proto[name]; if (typeof o !== 'function') return; proto[name] = function (...a) { let d = ''; try { d = owner(); if (d) pick(a).forEach(n => keep(n, d)); } catch (e) { } return o.apply(this, a); }; };
+        wrapIns(Node.prototype, 'appendChild', a => [a[0]]);
+        wrapIns(Node.prototype, 'insertBefore', a => [a[0]]);
+        ['append', 'prepend', 'before', 'after'].forEach(n => wrapIns(Element.prototype, n, a => a.filter(x => x && typeof x === 'object')));
+        wrapIns(Element.prototype, 'insertAdjacentElement', a => [a[1]]);
+        const oAdd = EventTarget.prototype.addEventListener;
+        EventTarget.prototype.addEventListener = function (t, f, o) { try { if (this === W || this === D || this === D.body || this === D.documentElement) { const d = owner(); if (d) R(d).lis.push([this, t, f, o]); } } catch (e) { } return oAdd.call(this, t, f, o); };
+        const oSI = W.setInterval, oST = W.setTimeout;
+        W.setInterval = function (...a) { const id = oSI.apply(this, a); try { const d = owner(); if (d) R(d).tim.add(id); } catch (e) { } return id; };
+        W.setTimeout = function (...a) { const id = oST.apply(this, a); try { const d = owner(); if (d) R(d).tim.add(id); } catch (e) { } return id; };
+        const oObs = MutationObserver.prototype.observe;
+        MutationObserver.prototype.observe = function (...a) { try { const d = owner(); if (d) R(d).obs.push(this); } catch (e) { } return oObs.apply(this, a); };
+    });
+    function patchEvents() {
+        safe(() => {
+            const es = SillyTavern.getContext().eventSource; if (!es || es.__qu) return; es.__qu = true;
+            ['on', 'once', 'makeFirst', 'makeLast'].forEach(k => { const o = es[k]; if (typeof o !== 'function') return; es[k] = function (t, f, ...x) { try { const d = owner(); if (d) { R(d).ev.push([t, f]); if (hot && hot.dir === d) hot.ev.push([t, f]); } } catch (e) { } return o.call(this, t, f, ...x); }; });
+        });
+        safe(() => {
+            const $ = window.jQuery; if (!$ || $.fn.__qu) return; $.fn.__qu = true;
+            const o = $.fn.on;
+            $.fn.on = function (...a) { try { const els = this.toArray(); if (els.some(e => e === window || e === document || e === document.body)) { const d = owner(); if (d) R(d).jq.push([this, a]); } } catch (e) { } return o.apply(this, a); };
+        });
+    }
+    patchEvents();
+    function cleanup(d) {
+        const r = reg.get(d); if (!r) return false;
+        const es = (() => { try { return SillyTavern.getContext().eventSource; } catch (e) { return null; } })();
+        r.ev.forEach(([t, f]) => safe(() => es.removeListener(t, f)));
+        r.lis.forEach(([el, t, f, o]) => safe(() => el.removeEventListener(t, f, o)));
+        r.tim.forEach(id => { safe(() => clearInterval(id)); safe(() => clearTimeout(id)); });
+        r.obs.forEach(o => safe(() => o.disconnect()));
+        r.jq.forEach(([$el, a]) => safe(() => { const h = a.filter(x => typeof x === 'function').pop(); if (typeof a[0] === 'string') { if (typeof a[1] === 'string') $el.off(a[0], a[1], h); else $el.off(a[0], h); } else $el.off(a[0]); }));
+        r.dom.forEach(w => safe(() => { const n = w.deref(); if (n && n.isConnected) n.remove(); }));
+        reg.delete(d);
+        return true;
+    }
+    // 认不出来时（插件比秒更先加载）：按名字删掉它在扩展面板和魔法棒里的入口
+    function removeByName(title) {
+        if (!title) return;
+        document.querySelectorAll('#extensions_settings .inline-drawer, #extensions_settings2 .inline-drawer').forEach(dr => {
+            const h = dr.querySelector('.inline-drawer-header'); if (!h || h.textContent.trim() !== title) return;
+            let top = dr; while (top.parentElement && !/^extensions_settings2?$/.test(top.parentElement.id)) top = top.parentElement;
+            top.remove();
+        });
+        document.querySelectorAll('#extensionsMenu > *').forEach(x => { if (x.textContent.trim() === title) x.remove(); });
+    }
+    async function hotLoad(it, oldTitle) {
+        const base = `/scripts/extensions/${it.name}/`;
+        const m = await (await fetch(base + `manifest.json?t=${Date.now()}`)).json();
+        const js = m.js ? base + m.js : '';
+        if (js) {
+            const src = await (await fetch(js + `?t=${Date.now()}`)).text();
+            if (/(from\s*|import\s*\(\s*|import\s+)['"](\.\/|(\.\.\/){1,2}(?!\.\.\/))/.test(src)) return false; // 多文件插件：换不干净，要刷新
+        }
+        if (!cleanup(it.dir)) removeByName(oldTitle);
+        const v = Date.now();
+        document.querySelectorAll('link[rel="stylesheet"]').forEach(l => { const h = l.getAttribute('href') || ''; if (h.includes(`third-party/${it.dir}/`)) l.setAttribute('href', h.split('?')[0] + '?v=' + v); });
+        if (m.css && ![...document.querySelectorAll('link[rel="stylesheet"]')].some(l => (l.getAttribute('href') || '').includes(`third-party/${it.dir}/`))) {
+            const l = document.createElement('link'); l.rel = 'stylesheet'; l.href = base + m.css + '?v=' + v; document.head.appendChild(l);
+        }
+        if (js) {
+            hot = { dir: it.dir, ev: [] };
+            try { await import(js + '?v=' + v); } finally { await new Promise(r => setTimeout(r, 400)); }
+            const h = hot; hot = null;
+            const c = SillyTavern.getContext(), E = c.eventTypes || {};
+            // 酒馆早就启动完了，新代码等的「启动完成」「换聊天」补发给它一次
+            for (const [t, f] of h.ev) {
+                if (t === E.APP_READY || t === 'app_ready' || t === E.SETTINGS_LOADED || t === E.EXTENSION_SETTINGS_LOADED) safe(() => f());
+                else if (t === E.CHAT_CHANGED || t === 'chat_id_changed') safe(() => f(c.getCurrentChatId?.()));
+            }
+        }
+        return true;
+    }
+
     const MODULE = 'quickUpdate';
     const BACK = 'qu-back';
     const ctx = () => { try { return SillyTavern.getContext(); } catch (e) { return {}; } };
@@ -54,17 +153,20 @@
             if (!r.ok) throw 0;
             const d = await r.json();
             it.hash = d.shortCommitHash || it.hash;
-            it.state = 'up';
-            try { const m = await (await fetch(`/scripts/extensions/${it.name}/manifest.json?t=${Date.now()}`)).json(); it.ver = m.version || it.ver; } catch (e) { }
+            const oldTitle = it.title;
+            try { const m = await (await fetch(`/scripts/extensions/${it.name}/manifest.json?t=${Date.now()}`)).json(); it.ver = m.version || it.ver; it.title = m.display_name || it.title; } catch (e) { }
+            let ok = false;
+            if (it.dir !== SELF) { try { ok = await hotLoad(it, oldTitle); } catch (e) { console.warn('[插件秒更] 热更新失败', it.dir, e); ok = false; } }
+            it.state = ok ? 'up' : 'need';
         } catch (e) { it.state = 'err'; }
         draw(); badge();
+        if (it.state === 'up') toast(`「${it.title}」已更新，已经生效`, 'success');
         return it.state === 'up';
     }
     async function updateAll() {
         const todo = list.filter(x => x.state === 'new');
         if (!todo.length) { toast('都是最新的'); return; }
         for (const it of todo) await update(it);
-        if (list.some(x => x.state === 'up')) reloadSoon();
     }
 
     /* ---------- 原地刷新，回到刚才的聊天 ---------- */
@@ -107,7 +209,7 @@
 
     /* ---------- 页面 ---------- */
     let root = null;
-    const STATE = { wait: '等待', busy: '…', ok: '最新', new: '有更新', up: '已更新', err: '出错', local: '本地' };
+    const STATE = { wait: '等待', busy: '…', ok: '最新', new: '有更新', up: '已生效', need: '刷新后生效', err: '出错', local: '本地' };
     function open() {
         try { const m = document.getElementById('extensionsMenu'); if (m) m.style.display = 'none'; } catch (e) { }
         if (root) return;
@@ -126,7 +228,7 @@
             else if (a === 'check') checkAll();
             else if (a === 'all') updateAll();
             else if (a === 'reload') { clearInterval(reloadTimer); reload(); }
-            else if (a === 'one') { const it = list[Number(b.dataset.i)]; if (it) update(it).then(ok => { if (ok) reloadSoon(); }); }
+            else if (a === 'one') { const it = list[Number(b.dataset.i)]; if (it) update(it); }
         });
         draw();
         if (!list.length || list.every(x => x.state === 'wait')) checkAll();
@@ -141,9 +243,9 @@
   ${it.state === 'new' ? `<button type="button" class="qu-b" data-act="one" data-i="${i}">更新</button>` : `<span class="qu-s">${STATE[it.state] || ''}</span>`}
 </div>`).join('') : '<div class="qu-empty">正在读取插件…</div>';
         if (!reloadTimer) {
-            const anyUp = list.some(x => x.state === 'up');
-            root.querySelector('.qu-foot').innerHTML = anyUp
-                ? '<button type="button" class="qu-main" data-act="reload">刷新生效（回到当前聊天）</button>'
+            const need = list.some(x => x.state === 'need');
+            root.querySelector('.qu-foot').innerHTML = need && !nNew
+                ? '<button type="button" class="qu-sec" data-act="check">重新检查</button><button type="button" class="qu-main" data-act="reload">有的要刷新才生效（回到当前聊天）</button>'
                 : `<button type="button" class="qu-sec" data-act="check">重新检查</button><button type="button" class="qu-main" data-act="all" ${nNew ? '' : 'disabled'}>${nNew ? `全部更新（${nNew}）` : '都是最新的'}</button>`;
         }
     }
@@ -167,7 +269,7 @@
         el.innerHTML = `<div class="inline-drawer"><div class="inline-drawer-toggle inline-drawer-header"><b>插件秒更</b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div>
 <div class="inline-drawer-content"><div class="flex-container"><div class="menu_button" id="qu-open">打开插件更新</div></div>
 <label class="checkbox_label"><input type="checkbox" id="qu-auto"><span>打开酒馆时自动检查，有更新在魔法棒里显示数字</span></label>
-<small>更新完原地刷新几秒，自动回到刚才的聊天，不用退出酒馆。</small></div></div>`;
+<small>更新完直接在酒馆里换上新代码，不用退出、不用刷新。</small></div></div>`;
         host.appendChild(el);
         el.querySelector('#qu-open').addEventListener('click', open);
         const cb = el.querySelector('#qu-auto'); cb.checked = S().auto !== false;
@@ -180,7 +282,7 @@
         ui();
         let n = 0; const t = setInterval(() => { ui(); if ((document.getElementById('qu-wand') && document.getElementById('qu-settings')) || ++n > 30) clearInterval(t); }, 1000);
         let didReady = false;
-        const ready = () => { if (didReady) return; didReady = true; goBack(); if (S().auto !== false) setTimeout(() => { discover().then(l => { list = l; const q = list.slice(); const run = async () => { while (q.length) await check(q.shift()); }; return Promise.all([run(), run()]); }).then(badge).catch(() => { }); }, 4000); };
+        const ready = () => { if (didReady) return; didReady = true; patchEvents(); goBack(); if (S().auto !== false) setTimeout(() => { discover().then(l => { list = l; const q = list.slice(); const run = async () => { while (q.length) await check(q.shift()); }; return Promise.all([run(), run()]); }).then(badge).catch(() => { }); }, 4000); };
         try { const { eventSource, eventTypes: E } = ctx(); if (eventSource && E?.APP_READY) eventSource.once ? eventSource.once(E.APP_READY, ready) : eventSource.on(E.APP_READY, ready); else setTimeout(ready, 3000); } catch (e) { setTimeout(ready, 3000); }
         setTimeout(ready, 6000); // 万一错过了 APP_READY
         window.QuickUpdate = { open, checkAll };
